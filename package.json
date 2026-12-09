@@ -19,12 +19,12 @@
   },
   "dependencies": {
     "postal-mime": "^4.2.1",
-    "unpdf": "^2.2.3"
+    "unpdf": "^3.0.0"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261201.1",
     "typescript": "^7.0.2",
-    "wrangler": "^4.170.0"
+    "wrangler": "^4.172.1"
   },
   "overrides": {
     "sharp": "0.35.5",

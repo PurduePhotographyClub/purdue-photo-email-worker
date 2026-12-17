@@ -390,6 +390,61 @@ test("preserves the legacy first key while distinguishing repeated lines and mem
   );
 });
 
+test("distinguishes calendar dates from order timestamps with an explicit offset", () => {
+  const dateText = createReceiptText("1 Membership 10.00 0.00 0.00 10.00");
+  const expected = [
+    ["1 Jan 2026", "2026-01-01T00:00:00.000Z", "club_date"],
+    ["1/1/2026", "2026-01-01T00:00:00.000Z", "club_date"],
+    ["2026-01-01", "2026-01-01T00:00:00.000Z", "club_date"],
+    ["2026-01-01T23:45:00", "2026-01-01T23:45:00.000Z", "club_date"],
+    ["2026-01-01T23:45:00-05:00", "2026-01-02T04:45:00.000Z", "instant"],
+  ];
+
+  for (const [input, purchasedAt, purchaseTimePrecision] of expected) {
+    const receipt = parseTooCoolReceiptText(dateText.replace("1 Jan 2026", input));
+    assert.equal(receipt.purchasedAt, purchasedAt);
+    assert.equal(receipt.purchaseTimePrecision, purchaseTimePrecision);
+    const [payload] = buildReceiptPayloads(receipt, "jdoe42@purdue.edu");
+    assert.equal(payload.purchasedAt, purchasedAt);
+    assert.equal(payload.purchaseTimePrecision, purchaseTimePrecision);
+    assert.equal(payload.idempotencyKey, "toocool:12345:membership:membership:1000");
+  }
+});
+
+test("marks a PDF generation date when no order date can be recovered", () => {
+  const text = createReceiptText("1 Membership 10.00 0.00 0.00 10.00")
+    .replace("Jane Doe Order Date: 1 Jan 2026", "Jane Doe")
+    .concat("\nThank you for using TooCOOL. Generated 1/3/2026 6:49:39 PM");
+  const receipt = parseTooCoolReceiptText(text);
+  const [payload] = buildReceiptPayloads(receipt, "jdoe42@purdue.edu");
+  assert.equal(payload.purchasedAt, "2026-01-03T00:00:00.000Z");
+  assert.equal(payload.purchaseTimePrecision, "document_date");
+});
+
+test("preserves date precision through receipt queue retries and legacy deduplication", async () => {
+  const sent = [];
+  const { env, stored } = createTestEnv(async (request) => {
+    sent.push(await request.json());
+    return sent.length === 1
+      ? Response.json({ error: "unavailable" }, { status: 503 })
+      : Response.json({ success: true }, { status: 202 });
+  });
+  const legacyPayload = createPayload();
+  const payload = { ...legacyPayload, purchaseTimePrecision: "club_date" };
+
+  await processReceiptPayload(env, payload, "2026-01-10T12:00:00.000Z");
+  const queueKey = `receipt-retry:${payload.idempotencyKey}`;
+  const queued = JSON.parse(stored.get(queueKey));
+  assert.equal(queued.payload.purchaseTimePrecision, "club_date");
+  await processReceiptPayload(env, legacyPayload, "2026-01-10T12:00:00.001Z");
+  assert.equal(JSON.parse(stored.get(queueKey)).payload.purchaseTimePrecision, "club_date");
+  await retryQueuedReceiptPayloads(env, new Date(Date.parse(queued.nextAttemptAt) + 1).toISOString());
+
+  assert.deepEqual(sent, [payload, payload]);
+  assert.deepEqual(await processReceiptPayload(env, legacyPayload), { duplicate: true, status: 200 });
+  assert.equal(sent.length, 2);
+});
+
 test("multi-quantity basic memberships use unit pricing and member-tier keys", () => {
   const payloads = buildReceiptPayloads(
     parseTooCoolReceiptText(
@@ -490,6 +545,7 @@ test("parses TooCOOL column-ordered text when footer copy precedes the item row"
     orderId: "143954",
     productName: "Membership Dues S26",
     purchasedAt: "2026-01-17T00:00:00.000Z",
+    purchaseTimePrecision: "club_date",
     tier: "member",
   }]);
 });

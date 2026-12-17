@@ -8,6 +8,7 @@ const TOOCOOL_CONFIRMATION_LABEL = "attention: toocool order confirmation";
 
 type ReceiptKind = "membership" | "rolls" | "prints";
 type MembershipTier = "member" | "facilities";
+type PurchaseTimePrecision = "instant" | "club_date" | "document_date";
 
 interface TooCoolLineItem {
   amount: string;
@@ -26,6 +27,7 @@ export interface TooCoolReceipt {
   lineItems: TooCoolLineItem[];
   orderId: string;
   purchasedAt: string;
+  purchaseTimePrecision?: PurchaseTimePrecision;
 }
 
 export interface ReceiptPayload {
@@ -37,6 +39,7 @@ export interface ReceiptPayload {
   orderId: string;
   productName: string;
   purchasedAt: string;
+  purchaseTimePrecision?: PurchaseTimePrecision;
   sourceMessageId?: string;
   sourceSender?: string;
   tier?: MembershipTier;
@@ -59,7 +62,7 @@ export function parseTooCoolReceiptText(text: string): TooCoolReceipt {
   const orderId = readOrderId(normalizedText, lines);
   const customerId = readCustomerId(normalizedText, lines, orderId).toLowerCase();
   const customerName = readCustomerName(normalizedText, lines, customerId);
-  const purchasedAt = readPurchasedAt(normalizedText);
+  const purchaseTime = readPurchaseTime(normalizedText);
   const lineItems = readLineItems(lines);
 
   if (lineItems.length === 0) {
@@ -71,7 +74,7 @@ export function parseTooCoolReceiptText(text: string): TooCoolReceipt {
     customerName,
     lineItems,
     orderId,
-    purchasedAt,
+    ...purchaseTime,
   };
 }
 
@@ -182,6 +185,7 @@ export function buildReceiptPayloads(
             : `${item.description} (quantity ${item.quantity})`
           : item.description,
         purchasedAt: receipt.purchasedAt,
+        ...(receipt.purchaseTimePrecision ? { purchaseTimePrecision: receipt.purchaseTimePrecision } : {}),
         ...(kind === "membership" && item.tier ? { tier: item.tier } : {}),
       } satisfies ReceiptPayload;
     });
@@ -442,20 +446,21 @@ function cleanName(value: string) {
     .slice(0, 120);
 }
 
-function readPurchasedAt(text: string) {
-  const orderDate = readInlineLabelValue(text, "Order Date");
+function readPurchaseTime(text: string) {
+  const orderDate = readInlineLabelValue(text, "Order Date") ?? findStackedDate(text);
   if (orderDate) {
-    return parseTooCoolDate(orderDate);
-  }
-
-  const stackedDate = findStackedDate(text);
-  if (stackedDate) {
-    return parseTooCoolDate(stackedDate);
+    const hasExplicitOffset = /(?:T|\s)\d{1,2}:\d{2}/i.test(orderDate) &&
+      /(?:Z|[+-]\d{2}:?\d{2}|\b(?:UTC|GMT)(?:[+-]\d{1,2}(?::?\d{2})?)?|\b[ECMP][SD]T)$/i.test(orderDate);
+    const purchaseTimePrecision = hasExplicitOffset ? "instant" : "club_date";
+    return { purchasedAt: parseTooCoolDate(orderDate, hasExplicitOffset), purchaseTimePrecision } as const;
   }
 
   const generatedDate = /Generated\s+([0-9]{1,2}\/[0-9]{1,2}\/[0-9]{4})/i.exec(text)?.[1]?.trim();
   if (generatedDate) {
-    return new Date(`${generatedDate} UTC`).toISOString();
+    return {
+      purchasedAt: parseTooCoolDate(generatedDate, false),
+      purchaseTimePrecision: "document_date",
+    } as const;
   }
 
   throw new Error("Missing TooCOOL order date.");
@@ -471,14 +476,10 @@ function findStackedDate(text: string) {
   return null;
 }
 
-function parseTooCoolDate(value: string) {
+function parseTooCoolDate(value: string, hasExplicitOffset: boolean) {
   const match = /^(\d{1,2})\s+([A-Za-z]{3,})\s+(\d{4})$/.exec(value);
   if (!match) {
-    const date = new Date(value);
-    if (Number.isNaN(date.getTime())) {
-      throw new Error("Invalid TooCOOL order date.");
-    }
-    return date.toISOString();
+    return parseReceiptDateString(value, hasExplicitOffset);
   }
 
   const month = monthIndex(match[2]);
@@ -487,6 +488,20 @@ function parseTooCoolDate(value: string) {
   }
 
   const date = new Date(Date.UTC(Number(match[3]), month, Number(match[1])));
+  return date.toISOString();
+}
+
+function parseReceiptDateString(value: string, hasExplicitOffset: boolean) {
+  // The UTC value preserves the source clock for date-only and offset-free orders.
+  const isoDateOnly = /^\d{4}-\d{2}-\d{2}$/.test(value);
+  const isoDateTime = /^\d{4}-\d{2}-\d{2}T/i.test(value);
+  const wireValue = hasExplicitOffset || isoDateOnly
+    ? value
+    : isoDateTime ? `${value}Z` : `${value} UTC`;
+  const date = new Date(wireValue);
+  if (Number.isNaN(date.getTime())) {
+    throw new Error("Invalid TooCOOL order date.");
+  }
   return date.toISOString();
 }
 

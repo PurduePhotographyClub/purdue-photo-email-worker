@@ -69,9 +69,10 @@ interface CachedReceiptIngressConfig extends ReceiptIngressConfig {
 
 export async function processReceiptPayload(
   env: Env,
-  payload: ReceiptPayload,
+  incomingPayload: ReceiptPayload,
   nowIso = new Date().toISOString(),
 ): Promise<ReceiptProcessResult> {
+  let payload = incomingPayload;
   const token = readEmailWorkerInternalToken(env);
   if (!env.API_WORKER) {
     throw new Error("API_WORKER service binding is required for receipt fulfillment.");
@@ -142,6 +143,10 @@ export async function processReceiptPayload(
       status: "failed",
     });
     throw new Error("Receipt payload conflicts with queued fulfillment state.");
+  }
+
+  if (!payload.purchaseTimePrecision && existing?.payload?.purchaseTimePrecision) {
+    payload = { ...payload, purchaseTimePrecision: existing.payload.purchaseTimePrecision };
   }
 
   const nowMs = Date.parse(nowIso);
@@ -896,6 +901,12 @@ function isReceiptPayload(value: unknown): value is ReceiptPayload {
     typeof candidate.productName === "string" &&
     typeof candidate.purchasedAt === "string" &&
     (
+      candidate.purchaseTimePrecision === undefined ||
+      candidate.purchaseTimePrecision === "instant" ||
+      candidate.purchaseTimePrecision === "club_date" ||
+      candidate.purchaseTimePrecision === "document_date"
+    ) &&
+    (
       candidate.sourceMessageId === undefined ||
       (
         typeof candidate.sourceMessageId === "string" &&
@@ -936,10 +947,13 @@ function isPermanentReceiptApiFailure(status: number) {
 }
 
 function areReceiptPayloadsEqual(left: ReceiptPayload, right: ReceiptPayload) {
-  return serializeReceiptPayload(left) === serializeReceiptPayload(right);
+  return serializeReceiptPayload(left) === serializeReceiptPayload(right) &&
+    (!left.purchaseTimePrecision || !right.purchaseTimePrecision ||
+      left.purchaseTimePrecision === right.purchaseTimePrecision);
 }
 
 function serializeReceiptPayload(payload: ReceiptPayload) {
+  // Keep the fingerprint stable when a reforward adds date precision.
   return JSON.stringify({
     amount: payload.amount,
     customerEmail: payload.customerEmail,

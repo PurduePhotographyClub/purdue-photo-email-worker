@@ -36,8 +36,11 @@ jobs:
       - name: Build
         run: npm run build
 
-      - name: React Doctor
-        run: npm run doctor
+      - name: Generate artifact manifest
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        shell: bash
+        run: |
+          (cd dist && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) > dist.sha256
 
       - name: Dependency audit
         run: npm audit --audit-level=high
@@ -55,7 +58,9 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: email-worker-dist
-          path: dist
+          path: |
+            dist
+            dist.sha256
           if-no-files-found: error
 
   deploy:
@@ -75,12 +80,21 @@ jobs:
         uses: actions/setup-node@v7
         with:
           node-version: 22
+          cache: npm
+
+      - name: Install locked deploy toolchain
+        run: npm ci --ignore-scripts
 
       - name: Download deploy artifact
         uses: actions/download-artifact@v8
         with:
           name: email-worker-dist
-          path: dist
+          path: .
+
+      - name: Verify artifact manifest
+        shell: bash
+        run: |
+          (cd dist && sha256sum -c ../dist.sha256)
 
       - name: Check Cloudflare deploy token
         id: cloudflare-token
@@ -100,4 +114,4 @@ jobs:
         env:
           CLOUDFLARE_ACCOUNT_ID: 63a413648250a48c6caa17e9963f5ee1
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        run: npx --yes wrangler@4.172.1 deploy dist/index.js --no-bundle --config wrangler.toml
+        run: ./node_modules/.bin/wrangler deploy dist/index.js --no-bundle --config wrangler.toml

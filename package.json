@@ -9,8 +9,7 @@
     "dev": "wrangler dev --port 8791",
     "test": "node --test --experimental-strip-types src/index.test.mjs",
     "typecheck": "tsc --noEmit",
-    "doctor": "npx react-doctor@latest --verbose --no-score --yes",
-    "verify": "npm run test && npm run typecheck && npm run build && npm run doctor"
+    "verify": "npm run test && npm run typecheck && npm run build"
   },
   "reactDoctor": {
     "ignore": {

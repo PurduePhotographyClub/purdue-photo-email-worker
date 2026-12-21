@@ -409,14 +409,28 @@ async function handleReceiptEmail(
     throw new Error("Receipt email is too large.");
   }
 
-  const rateLimitResponse = await checkEmailRateLimit(message, env);
+  const sourceSender = normalizeEmail(message.from);
+  const senderAuthenticated = hasVerifiedSenderAuthentication(
+    message.headers,
+    sourceSender,
+  );
+  if (!senderAuthenticated) {
+    const unauthRateLimit = await checkEmailRateLimit(message, env, "unauth");
+    if (unauthRateLimit) {
+      message.setReject("Too many receipt emails.");
+      return;
+    }
+    message.setReject("Email sender authentication failed.");
+    return;
+  }
+
+  const rateLimitResponse = await checkEmailRateLimit(message, env, "auth");
   if (rateLimitResponse) {
     message.setReject("Too many receipt emails.");
     return;
   }
 
   const ingressConfig = await getReceiptIngressConfig(env);
-  const sourceSender = normalizeEmail(message.from);
   if (sourceSender !== ingressConfig.allowedSenderEmail) {
     message.setReject("Unauthorized receipt sender.");
     return;
@@ -1107,14 +1121,164 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-async function checkEmailRateLimit(message: ForwardableEmailMessage, env: Env) {
+function hasVerifiedSenderAuthentication(
+  headers: Headers,
+  senderEmail: string,
+): boolean {
+  const senderDomain = senderEmail.split("@")[1]?.trim().toLowerCase() ?? "";
+  if (!senderDomain) {
+    return false;
+  }
+
+  // Evaluate topmost Cloudflare Authentication-Results / ARC-Authentication-Results headers.
+  const candidates = [
+    extractTopmostAuthResults(headers.get("authentication-results"), false),
+    extractTopmostAuthResults(headers.get("arc-authentication-results"), true),
+  ].filter((entry): entry is string => entry !== null);
+
+  if (candidates.length === 0) {
+    return false;
+  }
+
+  let sawPass = false;
+  for (const headerValue of candidates) {
+    const verdict = evaluateCloudflareAuthResults(headerValue, senderDomain);
+    if (verdict === "fail") {
+      return false;
+    }
+    if (verdict === "pass") {
+      sawPass = true;
+    }
+  }
+
+  return sawPass;
+}
+
+function extractTopmostAuthResults(
+  rawHeader: string | null,
+  isArc: boolean,
+): string | null {
+  if (!rawHeader) {
+    return null;
+  }
+
+  // Headers.get() comma-joins multiple headers in top-to-bottom order.
+  // Stop before any comma that starts a subsequent authserv-id header.
+  const topmost = rawHeader
+    .split(/,\s*(?=(?:i=\d+\s*;\s*)?[a-z0-9._-]+\s*;)/i)[0]
+    ?.trim();
+  if (!topmost) {
+    return null;
+  }
+
+  const normalized = topmost.toLowerCase();
+  if (isArc) {
+    const arcMatch = /^i=\d+\s*;\s*([^;\s]+)\s*;/.exec(normalized);
+    if (!arcMatch || !isCloudflareAuthServId(arcMatch[1])) {
+      return null;
+    }
+    return normalized;
+  }
+
+  const authServMatch = /^([^;\s]+)\s*;/.exec(normalized);
+  if (!authServMatch || !isCloudflareAuthServId(authServMatch[1])) {
+    return null;
+  }
+  return normalized;
+}
+
+function isCloudflareAuthServId(authServId: string): boolean {
+  return authServId === "mx.cloudflare.net" || authServId.endsWith(".cloudflare.net");
+}
+
+function evaluateCloudflareAuthResults(
+  headerValue: string,
+  senderDomain: string,
+): "pass" | "fail" | "none" {
+  const clauses = headerValue
+    .split(";")
+    .map((part) => part.trim())
+    .filter(Boolean);
+
+  let dmarcPassed = false;
+  let spfMailFromPassed = false;
+  let dkimPassed = false;
+
+  for (const clause of clauses) {
+    const dmarcMatch = /^dmarc=([a-z]+)\b/.exec(clause);
+    if (dmarcMatch) {
+      const result = dmarcMatch[1];
+      if (result === "fail" || result === "permerror" || result === "temperror") {
+        return "fail";
+      }
+      if (result === "pass") {
+        const headerFrom = extractAuthPropertyDomain(clause, "header.from");
+        if (headerFrom && domainsAlign(headerFrom, senderDomain)) {
+          dmarcPassed = true;
+        }
+      }
+      continue;
+    }
+
+    const spfMatch = /^spf=([a-z]+)\b/.exec(clause);
+    if (spfMatch && spfMatch[1] === "pass") {
+      // Only accept MAIL FROM SPF checks (not HELO-only checks) with explicit aligned domain.
+      const mailFromDomain = extractAuthPropertyDomain(clause, "smtp.mailfrom");
+      if (mailFromDomain && domainsAlign(mailFromDomain, senderDomain)) {
+        spfMailFromPassed = true;
+      }
+      continue;
+    }
+
+    const dkimMatch = /^dkim=([a-z]+)\b/.exec(clause);
+    if (dkimMatch && dkimMatch[1] === "pass") {
+      const dkimDomain = extractAuthPropertyDomain(clause, "header.d");
+      if (dkimDomain && domainsAlign(dkimDomain, senderDomain)) {
+        dkimPassed = true;
+      }
+    }
+  }
+
+  if (dmarcPassed || (spfMailFromPassed && dkimPassed)) {
+    return "pass";
+  }
+
+  return "none";
+}
+
+function extractAuthPropertyDomain(clause: string, propertyName: string): string | null {
+  const escaped = propertyName.replace(".", "\\.");
+  const match = new RegExp(`\\b${escaped}=(?:"([^"]+)"|<([^>]+)>|([^\\s;]+))`, "i").exec(clause);
+  const rawValue = (match?.[1] ?? match?.[2] ?? match?.[3] ?? "")
+    .trim()
+    .replace(/^["'<]+|["'>]+$/g, "")
+    .toLowerCase();
+  if (!rawValue) {
+    return null;
+  }
+
+  const domain = rawValue.includes("@") ? rawValue.split("@").pop() ?? "" : rawValue;
+  return /^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/.test(domain) ? domain : null;
+}
+
+function domainsAlign(candidate: string, senderDomain: string): boolean {
+  const left = candidate.replace(/\.+$/, "").toLowerCase();
+  const right = senderDomain.replace(/\.+$/, "").toLowerCase();
+  return left === right || right.endsWith(`.${left}`) || left.endsWith(`.${right}`);
+}
+
+async function checkEmailRateLimit(
+  message: ForwardableEmailMessage,
+  env: Env,
+  bucket: "auth" | "unauth" = "auth",
+) {
   if (!env.EMAIL_WORKER_RATE_LIMITER) {
     return null;
   }
 
-  const outcome = await env.EMAIL_WORKER_RATE_LIMITER.limit({
-    key: `email:${normalizeEmail(message.from)}`,
-  });
+  const sender = normalizeEmail(message.from);
+  const key = bucket === "unauth" ? `email:unauth:${sender}` : `email:${sender}`;
+  const outcome = await env.EMAIL_WORKER_RATE_LIMITER.limit({ key });
   return outcome.success ? null : outcome;
 }
 
@@ -1146,9 +1310,7 @@ async function checkHealthRateLimit(request: Request, env: Env, pathname: string
 }
 
 function getClientIdentity(request: Request) {
-  return request.headers.get("cf-connecting-ip")
-    || request.headers.get("x-forwarded-for")?.split(",")[0]?.trim()
-    || "unknown";
+  return request.headers.get("cf-connecting-ip")?.trim() || "unknown";
 }
 
 function healthResponse() {

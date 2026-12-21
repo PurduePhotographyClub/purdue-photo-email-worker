@@ -31,10 +31,18 @@ jobs:
           REPOSITORY: ${{ github.repository }}
           TESTED_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           TRUSTED_AUTHOR: alesgsanudoo
+          WORKFLOW_ACTOR: ${{ github.event.workflow_run.actor.login }}
         run: |
+          if [[ "$WORKFLOW_ACTOR" != "$TRUSTED_AUTHOR" && "$WORKFLOW_ACTOR" != "dependabot[bot]" ]]; then
+            echo "::notice::Skipping PR #$PR_NUMBER triggered by untrusted actor $WORKFLOW_ACTOR."
+            exit 0
+          fi
+
           pr_json="$(gh api "repos/$REPOSITORY/pulls/$PR_NUMBER")"
           author="$(jq -r '.user.login' <<< "$pr_json")"
           base_branch="$(jq -r '.base.ref' <<< "$pr_json")"
+          head_repo="$(jq -r '.head.repo.full_name // ""' <<< "$pr_json")"
+          head_sha="$(jq -r '.head.sha' <<< "$pr_json")"
           draft="$(jq -r '.draft' <<< "$pr_json")"
           state="$(jq -r '.state' <<< "$pr_json")"
 
@@ -43,12 +51,39 @@ jobs:
             exit 0
           fi
 
+          if [[ "$head_repo" != "$REPOSITORY" ]]; then
+            echo "::notice::Skipping PR #$PR_NUMBER from external repository $head_repo."
+            exit 0
+          fi
+
+          if [[ "$head_sha" != "$TESTED_HEAD_SHA" ]]; then
+            echo "::notice::Skipping PR #$PR_NUMBER because head SHA ($head_sha) does not match tested SHA ($TESTED_HEAD_SHA)."
+            exit 0
+          fi
+
           if [[ "$base_branch" != "main" || "$draft" == "true" || "$state" != "open" ]]; then
             echo "::notice::Skipping PR #$PR_NUMBER because it is not an open, ready PR into main."
             exit 0
           fi
 
+          untrusted_commits="$(gh api --paginate "repos/$REPOSITORY/pulls/$PR_NUMBER/commits" | jq -r \
+            --arg trusted "$TRUSTED_AUTHOR" \
+            '.[] | select(
+              ((.author.login // "") != $trusted and (.author.login // "") != "dependabot[bot]") or
+              ((.committer.login // "") != $trusted and (.committer.login // "") != "dependabot[bot]" and (.committer.login // "") != "web-flow")
+            ) | .sha')"
+          if [[ -n "$untrusted_commits" ]]; then
+            echo "::notice::Skipping PR #$PR_NUMBER because it contains commits from untrusted authors/committers."
+            exit 0
+          fi
+
           if [[ "$author" == "dependabot[bot]" ]]; then
+            workflow_changes="$(gh api --paginate "repos/$REPOSITORY/pulls/$PR_NUMBER/files" | jq -r '.[] | select(.filename | startswith(".github/workflows/")) | .filename')"
+            if [[ -n "$workflow_changes" ]]; then
+              echo "::notice::Skipping Dependabot PR #$PR_NUMBER because it modifies GitHub workflows."
+              exit 0
+            fi
+
             gh pr review "$PR_NUMBER" --repo "$REPOSITORY" --approve ||
               echo "::notice::Dependabot approval is disabled; repository rules will decide whether it can merge."
           fi

@@ -241,6 +241,7 @@ function createReceiptMimeEmail({
 }
 
 function createEmailMessage({
+  authenticationResults,
   from = "trusted.sender@example.com",
   messageId = "<receipt-123@example.com>",
   raw = createReceiptMimeEmail(),
@@ -249,10 +250,18 @@ function createEmailMessage({
 } = {}) {
   const rejections = [];
   const rawBytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+  const senderDomain = from.trim().toLowerCase().split("@")[1] || "example.com";
+  const resolvedAuthResults = authenticationResults === undefined
+    ? `mx.cloudflare.net; spf=pass smtp.mailfrom=${senderDomain}; dkim=pass header.d=${senderDomain}; dmarc=pass header.from=${senderDomain}`
+    : authenticationResults;
+  const headers = new Headers({ "message-id": messageId });
+  if (resolvedAuthResults) {
+    headers.set("authentication-results", resolvedAuthResults);
+  }
   return {
     message: {
       from,
-      headers: new Headers({ "message-id": messageId }),
+      headers,
       raw: new ReadableStream({
         start(controller) {
           controller.enqueue(rawBytes);
@@ -1645,7 +1654,10 @@ test("email ingress rejects an unconfigured forwarder before reading MIME", asyn
   const rejections = [];
   const message = {
     from: "purchaser@purdue.edu",
-    headers: new Headers({ "message-id": "<unconfigured-forwarder@example.com>" }),
+    headers: new Headers({
+      "authentication-results": "mx.cloudflare.net; dmarc=pass header.from=purdue.edu",
+      "message-id": "<unconfigured-forwarder@example.com>",
+    }),
     raw: {
       getReader() {
         rawRead = true;
@@ -1810,7 +1822,10 @@ test("email ingress fails closed for stale or invalid cached config", async () =
     const rejections = [];
     const message = {
       from: "trusted.sender@example.com",
-      headers: new Headers({ "message-id": "<cache-fail-closed@example.com>" }),
+      headers: new Headers({
+        "authentication-results": "mx.cloudflare.net; dmarc=pass header.from=example.com",
+        "message-id": "<cache-fail-closed@example.com>",
+      }),
       raw: {
         getReader() {
           rawRead = true;
@@ -1878,7 +1893,10 @@ test("email ingress never uses cache for config auth, route, or live validation 
     const rejections = [];
     const message = {
       from: "trusted.sender@example.com",
-      headers: new Headers({ "message-id": "<no-cache-bypass@example.com>" }),
+      headers: new Headers({
+        "authentication-results": "mx.cloudflare.net; dmarc=pass header.from=example.com",
+        "message-id": "<no-cache-bypass@example.com>",
+      }),
       raw: {
         getReader() {
           rawRead = true;
@@ -1916,6 +1934,7 @@ test("email ingress rejects wildcard and multiple-sender dashboard configuration
     const message = {
       from: "trusted.sender@example.com",
       headers: new Headers({
+        "authentication-results": "mx.cloudflare.net; dmarc=pass header.from=example.com",
         "message-id": "<receipt-invalid-config@example.com>",
       }),
       raw: {
@@ -2055,7 +2074,10 @@ test("email ingress rate limits the envelope sender before loading dashboard con
   const rejections = [];
   const message = {
     from: "  TRUSTED.SENDER@EXAMPLE.COM ",
-    headers: new Headers({ "message-id": "<rate-limited@example.com>" }),
+    headers: new Headers({
+      "authentication-results": "mx.cloudflare.net; dmarc=pass header.from=example.com",
+      "message-id": "<rate-limited@example.com>",
+    }),
     raw: {
       getReader() {
         rawRead = true;
@@ -2097,7 +2119,10 @@ test("email ingress fails closed when the dashboard sender setting is null", asy
   const rejections = [];
   const message = {
     from: "trusted.sender@example.com",
-    headers: new Headers({ "message-id": "<null-sender@example.com>" }),
+    headers: new Headers({
+      "authentication-results": "mx.cloudflare.net; dmarc=pass header.from=example.com",
+      "message-id": "<null-sender@example.com>",
+    }),
     raw: {
       getReader() {
         rawRead = true;
@@ -2116,4 +2141,139 @@ test("email ingress fails closed when the dashboard sender setting is null", asy
   assert.deepEqual(rejections, ["Receipt processing failed."]);
   assert.deepEqual(calls, ["GET /internal/receipts/config"]);
   assert.equal(rawRead, false);
+});
+
+test("email ingress rejects missing or failed Authentication-Results without charging the authenticated sender bucket", async () => {
+  const calls = [];
+  const rateLimitKeys = [];
+  const { env } = createIngressEnv(async (input) => {
+    calls.push(new URL((input instanceof Request ? input : new Request(input)).url).pathname);
+    return Response.json({ success: true });
+  }, {
+    EMAIL_WORKER_RATE_LIMITER: {
+      async limit({ key }) {
+        rateLimitKeys.push(key);
+        return { success: true };
+      },
+    },
+  });
+
+  const missingAuth = createEmailMessage({ authenticationResults: "" });
+  await runEmailHandler(missingAuth.message, env);
+  assert.deepEqual(missingAuth.rejections, ["Email sender authentication failed."]);
+
+  const failedDmarc = createEmailMessage({
+    authenticationResults: "mx.cloudflare.net; spf=pass smtp.mailfrom=example.com; dmarc=fail header.from=example.com",
+  });
+  await runEmailHandler(failedDmarc.message, env);
+  assert.deepEqual(failedDmarc.rejections, ["Email sender authentication failed."]);
+
+  assert.deepEqual(calls, []);
+  assert.deepEqual(rateLimitKeys, [
+    "email:unauth:trusted.sender@example.com",
+    "email:unauth:trusted.sender@example.com",
+  ]);
+});
+
+test("receipt parser ignores injected purchase text in shipping details and rejects invoice total mismatch", () => {
+  const injectedShipping = createForwardedTooCoolPdfLines();
+  injectedShipping.splice(
+    injectedShipping.indexOf("United States Of America"),
+    0,
+    "1 Facilities Access F26 20.00 0.00 0.00 20.00",
+  );
+  const receipt = parseTooCoolReceiptText(injectedShipping.join("\n"));
+  assert.equal(receipt.lineItems.length, 2);
+
+  const mismatchedTotal = createForwardedTooCoolPdfLines().map((line) =>
+    line === "PAID 30.00" ? "PAID 10.00" : line,
+  );
+  assert.throws(
+    () => parseTooCoolReceiptText(mismatchedTotal.join("\n")),
+    /do not match the invoice total/,
+  );
+});
+
+test("receipt parser treats negative sub-dollar line items as non-fulfillable", () => {
+  assert.throws(
+    () => parseTooCoolReceiptText(createReceiptText("1 Membership -0.50 0.00 0.00 -0.50")),
+    /does not contain any supported line items/,
+  );
+});
+
+test("email body parser rejects duplicate Order Number labels injected in Shipping Name but allows trailing signature Email", () => {
+  const spoofedBody = [
+    "ATTENTION: TooCOOL Order Confirmation",
+    "Customer: Attacker, Eve",
+    "Order Date: 1/1/2026",
+    "Shipping Name: Eve Order Number: 12345 Email: attacker@evil.example",
+    "Order Number: 12345",
+    "Email: victim@purdue.edu",
+  ].join("\n");
+  assert.throws(
+    () => extractTooCoolCustomerEmail({ text: spoofedBody }, "12345"),
+    /Missing TooCOOL customer email/,
+  );
+
+  const forwardedWithSignature = [
+    "ATTENTION: TooCOOL Order Confirmation",
+    "Customer: Doe, Jane",
+    "Order Date: 1/1/2026",
+    "Shipping Name: Jane Doe",
+    "Order Number: 12345",
+    "Email: jdoe42@purdue.edu",
+    "--",
+    "Club Treasurer",
+    "Email: treasurer@purduephotoclub.org",
+  ].join("\n");
+  assert.equal(
+    extractTooCoolCustomerEmail({ text: forwardedWithSignature }, "12345"),
+    "jdoe42@purdue.edu",
+  );
+});
+
+test("receipt parser supports international shipping addresses and discount rows while rejecting spoofed PAID or forged auth headers", async () => {
+  const intlLines = createForwardedTooCoolPdfLines().map((line) =>
+    line === "United States Of America" ? "Canada" : line,
+  );
+  const intlReceipt = parseTooCoolReceiptText(intlLines.join("\n"));
+  assert.equal(intlReceipt.lineItems.length, 2);
+
+  const discountedLines = createForwardedTooCoolPdfLines().map((line) =>
+    line === "PAID 30.00" ? "PAID 25.00" : line,
+  );
+  discountedLines.splice(
+    discountedLines.indexOf("PAID 25.00"),
+    0,
+    "1 Promo Discount -5.00 0.00 0.00 -5.00",
+  );
+  const discountedReceipt = parseTooCoolReceiptText(discountedLines.join("\n"));
+  assert.equal(discountedReceipt.lineItems.length, 2);
+
+  const spoofedPaid = createForwardedTooCoolPdfLines();
+  spoofedPaid.splice(
+    spoofedPaid.indexOf("United States Of America"),
+    0,
+    "1 Facilities Access F26 20.00 0.00 0.00 20.00",
+    "PAID 20.00",
+  );
+  assert.throws(
+    () => parseTooCoolReceiptText(spoofedPaid.join("\n")),
+    /conflicting PAID totals/,
+  );
+
+  const { env } = createIngressEnv(async () => Response.json({ success: true }));
+  // Forged downstream comma-joined header + missing header.from must be rejected.
+  const forged = createEmailMessage({
+    authenticationResults:
+      "mx.cloudflare.net; spf=fail smtp.mailfrom=evil.example, attacker.example; dmarc=pass header.from=example.com",
+  });
+  await runEmailHandler(forged.message, env);
+  assert.deepEqual(forged.rejections, ["Email sender authentication failed."]);
+
+  const missingHeaderFrom = createEmailMessage({
+    authenticationResults: "mx.cloudflare.net; dmarc=pass",
+  });
+  await runEmailHandler(missingHeaderFrom.message, env);
+  assert.deepEqual(missingHeaderFrom.rejections, ["Email sender authentication failed."]);
 });

@@ -298,10 +298,23 @@ function readTooCoolEmailRecord(block: string): TooCoolEmailRecord | null {
     return null;
   }
 
+  // Reject blocks with a duplicate "Order Number:" label (e.g., injected inside Shipping Name)
+  // while still permitting an unrelated "Email:" in a trailing treasurer signature or footer.
+  if (searchable.indexOf("order number:", orderNumberIndex + 13) >= 0) {
+    return null;
+  }
+
   const customerName = block.slice(customerIndex + 9, orderDateIndex).trim();
   const orderDate = block.slice(orderDateIndex + 11, shippingIndex).trim();
   const shippingName = block.slice(shippingIndex + 14, orderNumberIndex).trim();
   const orderId = block.slice(orderNumberIndex + 13, emailIndex).trim();
+  if (
+    shippingName.toLowerCase().includes("email:") ||
+    shippingName.toLowerCase().includes("order number:") ||
+    customerName.toLowerCase().includes("order number:")
+  ) {
+    return null;
+  }
   if (
     customerName.length === 0 || customerName.length > 200 ||
     orderDate.length === 0 || orderDate.length > 80 ||
@@ -523,23 +536,88 @@ function monthIndex(value: string) {
 }
 
 function readLineItems(lines: string[]): TooCoolLineItem[] {
+  // Anchor to the FIRST table header (fixed layout before any customer-controlled fields)
+  // and the LAST PAID marker (real invoice footer, so injected shipping text cannot terminate early).
   const headerIndex = lines.findIndex((line) => /^Quantity\s+Description\b/i.test(line));
-  const items: TooCoolLineItem[] = [];
-  if (headerIndex >= 0) {
-    for (const line of lines.slice(headerIndex + 1)) {
-      const item = parseLineItem(line);
-      if (item) {
-        items.push(item);
+  let lastPaidIndex = -1;
+  let paidItemsTotalCents: number | null = null;
+  let paidAmountLineCount = 0;
+
+  for (let index = Math.max(0, headerIndex + 1); index < lines.length; index += 1) {
+    const paidMatch = /^PAID(?:\s+(-?\d+(?:\.\d{2})))?\b/i.exec(lines[index]);
+    if (paidMatch) {
+      lastPaidIndex = index;
+      if (paidMatch[1]) {
+        paidAmountLineCount += 1;
+        paidItemsTotalCents = moneyToCents(paidMatch[1]);
       }
     }
   }
 
-  return items.length > 0 ? items : readStackedLineItems(lines);
+  if (paidAmountLineCount > 1) {
+    throw new Error("TooCOOL receipt contains conflicting PAID totals.");
+  }
+
+  const items: TooCoolLineItem[] = [];
+  let allTableRowsTotalCents = 0;
+  let sawTableRow = false;
+
+  if (headerIndex >= 0) {
+    const tableEnd = lastPaidIndex >= 0 ? lastPaidIndex : lines.length;
+    const afterHeader = lines.slice(headerIndex + 1, tableEnd);
+
+    // When the standard US shipping country marker appears in column-ordered PDFs, anchor past
+    // the LAST occurrence so customer text above the address end is skipped while international
+    // addresses (no "United States Of America" line) still parse normally.
+    let countryMarkerIndex = -1;
+    for (let index = 0; index < afterHeader.length; index += 1) {
+      if (/^United States Of America$/i.test(afterHeader[index])) {
+        countryMarkerIndex = index;
+      }
+    }
+    const scanStart = countryMarkerIndex >= 0 ? countryMarkerIndex + 1 : 0;
+
+    for (const line of afterHeader.slice(scanStart)) {
+      if (
+        /^(?:Subtotal|Total)\s+\$?-?\d+(?:\.\d{2})\b/i.test(line) ||
+        (sawTableRow && /^(?:Subtotal|Total)\b/i.test(line))
+      ) {
+        break;
+      }
+      const rawRow = parseRawLineItemRow(line);
+      if (!rawRow) {
+        continue;
+      }
+      sawTableRow = true;
+      allTableRowsTotalCents += rawRow.totalCents;
+      if (rawRow.fulfillable) {
+        items.push(rawRow.fulfillable);
+      }
+    }
+  }
+
+  if (items.length > 0) {
+    if (paidItemsTotalCents !== null && allTableRowsTotalCents !== paidItemsTotalCents) {
+      throw new Error("TooCOOL receipt line items do not match the invoice total.");
+    }
+    return items;
+  }
+
+  const stackedScope = lastPaidIndex >= 0 ? lines.slice(0, lastPaidIndex) : lines;
+  const stacked = readStackedLineItems(stackedScope);
+  if (stacked.items.length > 0 && paidItemsTotalCents !== null && stacked.totalCents !== paidItemsTotalCents) {
+    throw new Error("TooCOOL receipt line items do not match the invoice total.");
+  }
+  return stacked.items;
 }
 
-function readStackedLineItems(lines: string[]): TooCoolLineItem[] {
+function readStackedLineItems(lines: string[]): { items: TooCoolLineItem[]; totalCents: number } {
   const items: TooCoolLineItem[] = [];
+  let allRowsTotalCents = 0;
   for (let index = 0; index < lines.length; index += 1) {
+    if (/^PAID\b/i.test(lines[index])) {
+      break;
+    }
     if (!/^\d{1,3}$/.test(lines[index])) {
       continue;
     }
@@ -559,6 +637,7 @@ function readStackedLineItems(lines: string[]): TooCoolLineItem[] {
     const description = normalizeDescription(tail.slice(0, firstMoneyIndex).join(" "));
     const unitPriceCents = moneyToCents(moneyValues[0]);
     const totalCents = moneyToCents(moneyValues[3]);
+    allRowsTotalCents += totalCents;
     if (!isFulfillableReceiptLineItem(quantity, totalCents, unitPriceCents)) {
       continue;
     }
@@ -575,7 +654,7 @@ function readStackedLineItems(lines: string[]): TooCoolLineItem[] {
     });
   }
 
-  return items;
+  return { items, totalCents: allRowsTotalCents };
 }
 
 function firstMoneyValues(values: string[], startIndex: number) {
@@ -588,7 +667,9 @@ function firstMoneyValues(values: string[], startIndex: number) {
   return moneyValues;
 }
 
-function parseLineItem(line: string): TooCoolLineItem | null {
+function parseRawLineItemRow(
+  line: string,
+): { fulfillable: TooCoolLineItem | null; totalCents: number } | null {
   const match = /^(\d+)\s+(.+?)\s+(-?\d+(?:\.\d{2}))\s+(-?\d+(?:\.\d{2}))\s+(-?\d+(?:\.\d{2}))\s+(-?\d+(?:\.\d{2}))$/.exec(line);
   if (!match) {
     return null;
@@ -599,19 +680,22 @@ function parseLineItem(line: string): TooCoolLineItem | null {
   const unitPriceCents = moneyToCents(match[3]);
   const totalCents = moneyToCents(match[6]);
   if (!isFulfillableReceiptLineItem(quantity, totalCents, unitPriceCents)) {
-    return null;
+    return { fulfillable: null, totalCents };
   }
   const classification = classifyLineItem(description, unitPriceCents);
 
   return {
-    amount: formatMoney(totalCents),
-    description,
-    kind: classification.kind,
-    quantity,
-    tier: classification.tier,
+    fulfillable: {
+      amount: formatMoney(totalCents),
+      description,
+      kind: classification.kind,
+      quantity,
+      tier: classification.tier,
+      totalCents,
+      unitAmount: formatMoney(unitPriceCents),
+      unitPriceCents,
+    },
     totalCents,
-    unitAmount: formatMoney(unitPriceCents),
-    unitPriceCents,
   };
 }
 
@@ -661,8 +745,12 @@ function slugify(value: string) {
 }
 
 function moneyToCents(value: string) {
-  const [dollars = "0", cents = "0"] = value.split(".");
-  return (Number(dollars) * 100) + Number(cents.padEnd(2, "0").slice(0, 2));
+  const trimmed = value.trim();
+  const negative = trimmed.startsWith("-");
+  const unsigned = negative ? trimmed.slice(1) : trimmed;
+  const [dollars = "0", cents = "0"] = unsigned.split(".");
+  const magnitude = (Number(dollars) * 100) + Number(cents.padEnd(2, "0").slice(0, 2));
+  return negative ? -magnitude : magnitude;
 }
 
 function isFulfillableReceiptLineItem(
